@@ -29,6 +29,8 @@ from dotenv import load_dotenv
 FEEDS = {
     "OpenAI": "https://openai.com/news/rss.xml",
     "Anthropic": "https://www.any-feeds.com/api/feeds/custom/cmlvzoxzq0000k004xiy14qf6/rss.xml",
+    "Google AI": "https://blog.google/innovation-and-ai/technology/ai/rss/",
+    "Meta AI": "https://ai.meta.com/blog/",
     "Redwood Research": "https://blog.redwoodresearch.org/feed",
     "Wired AI": "https://www.wired.com/feed/tag/ai/latest/rss",
     "Slashdot": "http://rss.slashdot.org/Slashdot/slashdotMain",
@@ -39,6 +41,9 @@ FEEDS = {
 DEFAULT_MODEL = "llama3.2:3b"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 ARTICLES_PER_SOURCE = 2
+PRODUCT_LINK_LIMIT = 5
+PRODUCT_SCAN_LIMIT = 40
+HN_LOOKBACK_DAYS = 90
 GENERAL_FEED_SCAN_LIMIT = 40
 HISTORY_DAYS = 7
 HUGGINGFACE_MODEL_CANDIDATES = 12
@@ -56,6 +61,8 @@ USER_AGENT = (
 SOURCE_PROFILES = {
     "OpenAI": ("Company announcement", "primary"),
     "Anthropic": ("Company announcement", "primary"),
+    "Google AI": ("Company announcement", "primary"),
+    "Meta AI": ("Company announcement", "primary"),
     "Redwood Research": ("Research commentary", "commentary"),
     "Wired AI": ("News report", "secondary"),
     "Slashdot": ("Aggregator/repost", "aggregator"),
@@ -393,13 +400,119 @@ class Article:
     rank_reason: str = "Publication recency"
 
 
+class MetaBlogParser(HTMLParser):
+    """Read article links and dates from their common HTML card containers."""
+    VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
+    def __init__(self):
+        super().__init__()
+        self.entries: dict[str, dict[str, Any]] = {}
+        self.stack: list[dict[str, Any]] = []
+        self.active_url = ""
+        self.title_parts: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in self.VOID_TAGS:
+            self.stack.append({"tag": tag, "links": set(), "dates": set()})
+        if tag != "a":
+            return
+        attributes = dict(attrs)
+        href = urllib.parse.urljoin("https://ai.meta.com", attributes.get("href", ""))
+        parsed = urllib.parse.urlsplit(href)
+        if parsed.hostname == "ai.meta.com" and re.fullmatch(r"/blog/[^/]+/?", parsed.path):
+            self.active_url = canonical_url(href)
+            self.title_parts = []
+            label = re.sub(r"^Read\s+", "", attributes.get("aria-label", ""))
+            self.entries.setdefault(self.active_url, {"link": href, "title": label})
+            self.stack[-1]["links"].add(self.active_url)
+
+    def handle_data(self, data):
+        if self.active_url:
+            self.title_parts.append(data)
+        if self.stack and re.fullmatch(r"\s*[A-Z][a-z]+ \d{1,2}, \d{4}\s*", data):
+            try:
+                date = datetime.strptime(data.strip(), "%B %d, %Y").replace(tzinfo=timezone.utc)
+                self.stack[-1]["dates"].add(date)
+            except ValueError:
+                pass
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.active_url:
+            title = plain_text(" ".join(self.title_parts))
+            if title and title.casefold() not in {"featured", "learn more", "read more"}:
+                existing = self.entries[self.active_url].get("title", "")
+                if len(title) > len(existing):
+                    self.entries[self.active_url]["title"] = title
+            self.active_url = ""
+            self.title_parts = []
+        matching = next((i for i in range(len(self.stack) - 1, -1, -1) if self.stack[i]["tag"] == tag), None)
+        if matching is None:
+            return
+        while len(self.stack) > matching:
+            node = self.stack.pop()
+            if len(node["links"]) == 1 and len(node["dates"]) == 1:
+                entry = self.entries[next(iter(node["links"]))]
+                date = next(iter(node["dates"]))
+                if not entry.get("published"):
+                    entry.update(published=date.strftime("%Y-%m-%d"), published_parsed=date.utctimetuple())
+            if self.stack:
+                self.stack[-1]["links"].update(node["links"])
+                self.stack[-1]["dates"].update(node["dates"])
+
+
+def popularity_url_key(url: str) -> str:
+    parsed = urllib.parse.urlsplit(canonical_url(url))
+    return parsed.netloc.removeprefix("www.") + parsed.path + ("?" + parsed.query if parsed.query else "")
+
+
+def rank_product_candidates(source: str, candidates: list[Any], timeout: int) -> list[Any]:
+    """Use exact-URL Hacker News points as a common, explicitly labeled signal."""
+    domains = {"OpenAI": "openai.com", "Anthropic": "anthropic.com", "Google AI": "blog.google", "Meta AI": "ai.meta.com", "Hugging Face News": "huggingface.co"}
+    domain = domains.get(source)
+    scores: dict[str, float] = {}
+    available = True
+    try:
+        if not domain:
+            raise ValueError("No popularity domain configured")
+        query = urllib.parse.urlencode({"query": domain, "restrictSearchableAttributes": "url", "tags": "story", "hitsPerPage": 1000, "numericFilters": f"created_at_i>{int(time.time()) - HN_LOOKBACK_DAYS * 86400}"})
+        request = urllib.request.Request("https://hn.algolia.com/api/v1/search?" + query, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read(5_000_000).decode("utf-8"))
+        if not isinstance(payload.get("hits"), list):
+            raise ValueError("Invalid popularity response")
+        for hit in payload["hits"]:
+            url = hit.get("url")
+            if isinstance(url, str) and url:
+                key = popularity_url_key(url)
+                scores[key] = max(scores.get(key, 0), numeric_value(hit.get("points")))
+        if payload.get("nbHits", 0) > 1000:
+            logging.warning("%s: popularity lookup limited to 1,000 recent Hacker News matches", source)
+    except (ValueError, TypeError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        available = False
+        logging.warning("%s popularity unavailable (%s); using publication recency", source, type(exc).__name__)
+    ranked = []
+    for original in candidates:
+        entry = dict(original)
+        points = scores.get(popularity_url_key(str(entry.get("link", ""))), 0)
+        entry["product_points"] = points
+        entry["product_reason"] = (f"Hacker News: {points:g} points (strongest exact-URL submission in the last {HN_LOOKBACK_DAYS} days)" if points else ("No matched Hacker News points; publication recency fallback" if available else "Hacker News unavailable; publication recency fallback"))
+        ranked.append(entry)
+    return sorted(ranked, key=lambda entry: (entry["product_points"], entry_rank(entry)[1]), reverse=True)
+
+
+def select_product_links(articles: list[Article]) -> list[Article]:
+    products = sorted((article for article in articles if article.content_type == "Company announcement"), key=lambda article: (article.popularity_score, article.recency_score), reverse=True)[:PRODUCT_LINK_LIMIT]
+    # Keep the selected product links in ranked order and other report sections intact.
+    return products + [article for article in articles if article.content_type != "Company announcement"]
+
+
 def fetch_feed(source: str, url: str, seen_urls: set[str], timeout: int = REQUEST_TIMEOUT_SECONDS) -> tuple[list[Article], str]:
-    """Download and parse one RSS/Atom feed, returning at most two entries."""
+    """Collect up to five product candidates, or two items for other sections."""
     started = time.monotonic()
     logging.info("Fetching %s feed", source)
     request = urllib.request.Request(
         url,
-        headers={"User-Agent": USER_AGENT, "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"},
+        headers={"User-Agent": "Mozilla/5.0" if source == "Meta AI" else USER_AGENT, "Accept": "text/html" if source == "Meta AI" else "application/rss+xml, application/atom+xml, application/xml, text/xml"},
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -408,7 +521,12 @@ def fetch_feed(source: str, url: str, seen_urls: set[str], timeout: int = REQUES
         logging.warning("Could not fetch %s: %s", source, exc)
         return [], "source unavailable"
 
-    parsed = feedparser.parse(payload)
+    if source == "Meta AI":
+        blog = MetaBlogParser()
+        blog.feed(payload.decode("utf-8", errors="replace"))
+        parsed = feedparser.FeedParserDict(entries=[entry for entry in blog.entries.values() if entry.get("title")])
+    else:
+        parsed = feedparser.parse(payload)
     if getattr(parsed, "bozo", False):
         logging.warning("%s returned malformed feed content: %s", source, parsed.get("bozo_exception", "unknown error"))
     if not parsed.entries:
@@ -420,7 +538,13 @@ def fetch_feed(source: str, url: str, seen_urls: set[str], timeout: int = REQUES
         candidates = [entry for entry in candidates if is_ai_relevant(entry)]
         if not candidates:
             logging.warning("%s returned no explicitly AI-related entries", source)
-    candidates = sorted(candidates, key=entry_rank, reverse=True)
+    is_product = SOURCE_PROFILES.get(source, ("", ""))[0] == "Company announcement"
+    if is_product:
+        candidates = [entry for entry in candidates if entry.get("link") and canonical_url(entry["link"]) not in seen_urls]
+        candidates = sorted(candidates, key=entry_rank, reverse=True)[:PRODUCT_SCAN_LIMIT]
+        candidates = rank_product_candidates(source, candidates, timeout) if candidates else []
+    else:
+        candidates = sorted(candidates, key=entry_rank, reverse=True)
 
     articles: list[Article] = []
     for entry in candidates:
@@ -449,6 +573,8 @@ def fetch_feed(source: str, url: str, seen_urls: set[str], timeout: int = REQUES
                 source_text, extraction_quality = "", "title_only"
         content_type, source_tier = SOURCE_PROFILES.get(source, ("News report", "secondary"))
         popularity, recency = entry_rank(entry)
+        if is_product:
+            popularity = entry.get("product_points", 0)
         articles.append(
             Article(
                 source=source,
@@ -462,10 +588,10 @@ def fetch_feed(source: str, url: str, seen_urls: set[str], timeout: int = REQUES
                 extraction_quality=extraction_quality,
                 popularity_score=popularity,
                 recency_score=recency,
-                rank_reason=f"Engagement {popularity:g}; recency {int(recency) if recency else 'unavailable'}",
+                rank_reason=entry.get("product_reason", f"Engagement {popularity:g}; recency {int(recency) if recency else 'unavailable'}"),
             )
         )
-        if len(articles) >= ARTICLES_PER_SOURCE:
+        if len(articles) >= (PRODUCT_LINK_LIMIT if is_product else ARTICLES_PER_SOURCE):
             break
     status = "ok" if articles else "no new eligible items"
     logging.info("Finished %s: %d item(s), %s, %.1fs", source, len(articles), status, time.monotonic() - started)
@@ -572,7 +698,7 @@ def fetch_all_feeds(seen_urls: set[str]) -> tuple[list[Article], list[str]]:
         articles.extend(model_articles)
     if status != "ok":
         source_notes.append(f"Hugging Face Models: {status}")
-    deduplicated = deduplicate_articles(articles)
+    deduplicated = select_product_links(deduplicate_articles(articles))
     logging.info("Retrieval complete: %d candidate(s), %d after deduplication", len(articles), len(deduplicated))
     return deduplicated, source_notes
 
@@ -855,7 +981,8 @@ def render_html(raw_digest: dict[str, Any], articles: list[Article], unavailable
     sections = []
     for source, items in groups.items():
         cards = "".join(article_item(article, summaries[index]) for index, article in items)
-        sections.append(f'<section><h2>{html.escape(source)}</h2><ul class="article-list">{cards}</ul></section>')
+        ranking_note = '<p class="muted">Top five available links by Hacker News points; publication recency breaks ties or fills gaps when popularity data is unavailable.</p>' if source == "Product and lab announcements" else ""
+        sections.append(f'<section><h2>{html.escape(source)}</h2>{ranking_note}<ul class="article-list">{cards}</ul></section>')
     glossary = "".join(f'<div class="term"><dt>{html.escape(term)}</dt><dd>{html.escape(definition)}</dd></div>' for term, definition in glossary_items)
     if not glossary:
         glossary = '<p class="muted">No additional technical terms required explanation today.</p>'

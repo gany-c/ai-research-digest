@@ -6,6 +6,8 @@
 
 - OpenAI News
 - Anthropic (via the supplied Any Feeds endpoint)
+- Google AI (official RSS feed)
+- Meta AI (official blog page; it does not expose a working RSS endpoint)
 - Redwood Research
 - Wired AI
 - Slashdot
@@ -13,7 +15,24 @@
 - Hugging Face News
 - Hugging Face trending models (from the public Hub API and model cards)
 
-For each source, the digest ranks eligible items using engagement metadata exposed by that source—such as reactions, comments, likes, downloads, or trending score—and uses publication recency as the fallback. It then selects up to two items that have not appeared during the preceding seven calendar days. The Hugging Face section gives a short explanation of each selected model and includes benchmark or evaluation details only when the model card supplies them; a trending score is treated as a popularity signal, not an accuracy ranking. An unavailable or malformed source is logged and skipped while the other sources continue processing.
+The **Product and lab announcements** section selects up to **five links total**
+across OpenAI, Anthropic, Google AI, Meta AI, and Hugging Face News. It examines up
+to 40 recent unseen candidates per source, ranks them by Hacker News points from
+exact-URL submissions indexed in the preceding 90 days, and uses publication
+recency for ties or when popularity data is absent. The strongest submission's
+points are used for a link, not a sum across reposts. This is a Hacker News
+engagement proxy, not a claim about overall internet popularity. Each source's
+lookup is bounded to 1,000 search matches; outages and unmatched URLs are labeled
+as recency fallbacks in the report. There are no per-source quotas in the final
+product section, so Google and Meta appear when their links rank in the top five.
+
+Other sections retain the previous two-items-per-source selection behavior,
+source engagement and recency ranking, and seven-day history. Only links included
+in the final report enter history. Hugging Face model trending scores remain
+popularity signals, not accuracy rankings. Unavailable sources are logged and
+skipped. All summarization still uses local Ollama; the product-ranking lookup
+sends public source domains to the public Hacker News search API.
+
 
 RSS feeds and Hugging Face metadata are retrieved concurrently with a bounded six-thread pool. Results are restored to the configured source order before deduplication and rendering. Ollama summaries use a separate, configurable two-worker pool and are restored to article order before rendering.
 
