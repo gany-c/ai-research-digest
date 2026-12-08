@@ -141,3 +141,60 @@ The wrapper resolves the repository and virtual-environment paths itself, so it 
 - **Dashboard says it cannot load the renderer:** reconnect to the internet and reload the HTML file so the CDN scripts can load.
 
 The local inference call follows Ollama's official [`POST /api/chat`](https://docs.ollama.com/api/chat) interface with streaming disabled. Ollama's local API does not require authentication.
+
+## Reliable daily scheduling
+
+The installed cron entry checks every 15 minutes from 9 AM through 11:45 PM in
+the Mac's local timezone (Asia/Kolkata). `run_daily.py` runs the original wrapper
+only until that day's report completes successfully. Its file lock prevents
+concurrent scheduled runs, and `.daily_run.json` records the last successful date.
+A failed source collection or model startup remains eligible for the next check.
+A healthy day with no unseen items produces an explicit no-new-items report.
+
+```cron
+*/15 9-23 * * * /absolute/path/to/ai-research-digest/.venv/bin/python /absolute/path/to/ai-research-digest/run_daily.py >> /absolute/path/to/ai-research-digest/digest-cron.log 2>&1
+```
+
+Replace the previous 9 AM entry rather than adding both. Cron does not wake a
+sleeping Mac: if it is asleep at 9 AM, the next check while awake and online can
+catch up later that day. If it stays asleep or off all day, no report can run.
+Manual `./run_digest_cron.sh` runs remain available and intentionally bypass the
+daily success marker. Reports are still saved to the Desktop.
+
+## AI in Healthcare digest
+
+A second, separate report focuses on AI in healthcare: ambient scribes and clinical
+documentation, revenue-cycle management (coding, claims, denials, prior
+authorization), agentic automation, health models, and clinical AI research.
+
+```bash
+python main.py --profile healthcare
+```
+
+It writes `~/Desktop/ai_healthcare_digest_YYYY-MM-DD.html` and keeps its own
+seven-day history in `.digest_history_healthcare.json`, so the two reports never
+suppress each other's links.
+
+Sources: Google Research, Google AI, OpenAI and Anthropic (health-related titles
+only); STAT Health Tech, Fierce Healthcare, Healthcare Dive, HIT Consultant and
+HealthTech Magazine (AI, scribe, RCM or automation titles only); a Google News
+search for scribe/RCM/prior-auth coverage (shown as headlines only, because
+Google News supplies no article text); arXiv clinical-AI preprints; medRxiv
+Health Informatics (AI-related only); and trending Hugging Face models tagged
+`medical`. Items about scribes, RCM and agents are collected first and shown
+in a **Spotlight** section at the top. Edit `HEALTHCARE_FEEDS`,
+`HEALTHCARE_FEED_FILTERS` and `HEALTHCARE_FOCUS_PATTERN` in `main.py` to tune it.
+
+The installed crontab alternates the reports by weekday: the healthcare digest
+on Monday, Wednesday and Friday, the general digest on Tuesday, Thursday and
+Sunday, and nothing on Saturday.
+
+```cron
+*/15 9-23 * * 1,3,5 /absolute/path/to/ai-research-digest/.venv/bin/python /absolute/path/to/ai-research-digest/run_daily.py --profile healthcare >> /absolute/path/to/ai-research-digest/digest-cron.log 2>&1
+*/15 9-23 * * 0,2,4 /absolute/path/to/ai-research-digest/.venv/bin/python /absolute/path/to/ai-research-digest/run_daily.py --profile general >> /absolute/path/to/ai-research-digest/digest-cron.log 2>&1
+```
+
+Without `--profile`, `run_daily.py` builds both reports one after the other,
+so they never compete for Ollama. Each has its own success marker
+(`.daily_run.json` and `.daily_run_healthcare.json`); if one fails, the other
+still completes and the failed one is retried at the next check.

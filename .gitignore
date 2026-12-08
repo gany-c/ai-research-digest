@@ -6,3 +6,11 @@ __pycache__/
 *.log
 .digest_history.json
 .digest_history.json.tmp
+
+.daily_run.json
+.daily_run.json.tmp
+.daily_run.lock
+.digest_history_healthcare.json
+.digest_history_healthcare.json.tmp
+.daily_run_healthcare.json
+.daily_run_healthcare.json.tmp

@@ -98,5 +98,10 @@ fi
 
 log "Generating the AI research digest."
 cd "$SCRIPT_DIR"
-"$PYTHON_BIN" main.py "$@"
-log "Digest generation completed successfully."
+if "$PYTHON_BIN" main.py "$@"; then
+    log "Digest generation completed successfully."
+else
+    status=$?
+    log "ERROR: Digest generation failed (exit $status)."
+    exit "$status"
+fi
